@@ -66,7 +66,7 @@ class Ed25519SignatureBlock(TypedDict):
 class Ed25519Keypair(TypedDict):
     """Bare-bones holder for an Ed25519 keypair (avoids leaking ``cryptography`` types)."""
 
-    private_key: ed25519.Ed25519PrivateKey
+    private_key: ed25519.Ed25519PrivateKey  # gitleaks:allow
     public_key: ed25519.Ed25519PublicKey
 
 

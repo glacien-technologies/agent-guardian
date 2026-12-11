@@ -93,6 +93,13 @@ ValidationStatus = Literal[
 #: is a string the user might plausibly type today and have it work.
 KNOWN_MODELS: Final[dict[str, tuple[str, ...]]] = {
     "openai": (
+        "gpt-6",
+        "gpt-6-cyber",
+        "gpt-5.4",
+        "gpt-5",
+        "gpt-5-mini",
+        "gpt-4.1",
+        "gpt-4.1-mini",
         "gpt-4o",
         "gpt-4o-mini",
         "gpt-4-turbo",
@@ -100,9 +107,14 @@ KNOWN_MODELS: Final[dict[str, tuple[str, ...]]] = {
         "gpt-3.5-turbo",
         "o1",
         "o1-mini",
+        "o3",
         "o3-mini",
+        "o4-mini",
     ),
     "anthropic": (
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
         "claude-opus-4-5",
         "claude-sonnet-4-5",
         "claude-haiku-4-5",
@@ -111,6 +123,9 @@ KNOWN_MODELS: Final[dict[str, tuple[str, ...]]] = {
         "claude-3-5-haiku-latest",
     ),
     "gemini": (
+        "gemini-3.5-flash",
+        "gemini-3.1-pro-preview",
+        "gemini-3.1-flash-lite",
         "gemini-2.5-flash",
         "gemini-2.5-pro",
         "gemini-1.5-flash",
@@ -118,11 +133,24 @@ KNOWN_MODELS: Final[dict[str, tuple[str, ...]]] = {
         "gemini-1.5-flash-8b",
     ),
     "vertex": (
+        "gemini-3.5-flash",
+        "gemini-3.1-pro-preview",
+        "gemini-3.1-flash-lite",
         "gemini-2.5-flash",
         "gemini-2.5-pro",
         "gemini-2.5-flash-lite",
         "gemini-2.0-flash",
         "gemini-2.0-flash-lite",
+    ),
+    "bedrock": (
+        "global.amazon.ergo-1.0",
+        "us.amazon.ergo-1.0",
+        "eu.amazon.ergo-1.0",
+        "apac.amazon.ergo-1.0",
+        "amazon.ergo-1.0",
+        "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "global.anthropic.claude-sonnet-4-6",
+        "global.anthropic.claude-opus-4-6-v1",
     ),
     # Azure deployment names are user-defined, so there is no stable corpus to
     # power a "did you mean" suggestion — kept empty intentionally.
@@ -615,11 +643,13 @@ def _probe_ollama(
 
 
 def _probe_bedrock(model: str) -> ModelValidationResult:
-    """Bedrock: try ``boto3 bedrock.get_foundation_model``.
+    """Bedrock: probe foundation model or cross-region/global inference profile.
 
-    Returns ``unsupported`` (valid=True) if boto3 isn't installed — the
-    CLI's LLM factory already surfaces that as a clear ImportError, and
-    we'd rather defer than re-create the message here.
+    Uses ``bedrock.get_inference_profile`` when ``model`` is an inference-profile
+    ID or ARN (``global.*``, ``us.*``, ``eu.*``, ``apac.*``, ``jp.*``, ``au.*``,
+    or ``arn:...:inference-profile/...``), and ``bedrock.get_foundation_model``
+    for bare foundation model IDs. Returns ``unsupported`` (valid=True) if
+    ``boto3`` isn't installed.
     """
     try:
         import boto3
@@ -633,10 +663,19 @@ def _probe_bedrock(model: str) -> ModelValidationResult:
             message="boto3 not installed; deferring Bedrock validation to scan time.",
         )
 
+    from agent_guardian.llm.bedrock import is_inference_profile_id, parse_bedrock_arn
+
+    parsed_arn = parse_bedrock_arn(model)
+    arn_region = parsed_arn[1] if parsed_arn is not None and parsed_arn[1] else None
+    is_profile = is_inference_profile_id(model)
+
     try:
-        region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+        region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or arn_region
         client = boto3.client("bedrock", region_name=region) if region else boto3.client("bedrock")
-        client.get_foundation_model(modelIdentifier=model)
+        if is_profile and hasattr(client, "get_inference_profile"):
+            client.get_inference_profile(inferenceProfileIdentifier=model)
+        else:
+            client.get_foundation_model(modelIdentifier=model)
     except NoCredentialsError as exc:
         return ModelValidationResult(
             valid=False,
@@ -651,16 +690,20 @@ def _probe_bedrock(model: str) -> ModelValidationResult:
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "")
         if code == "ResourceNotFoundException":
+            suggestion = _suggest_for("bedrock", model)
+            hint = f"\nDid you mean `{suggestion}`?" if suggestion else ""
             return ModelValidationResult(
                 valid=False,
                 status="not_found",
                 provider="bedrock",
                 model=model,
                 message=(
-                    f"Unknown Bedrock model id '{model}'.\n"
-                    "Run `aws bedrock list-foundation-models` to see "
+                    f"Unknown Bedrock model id '{model}'.{hint}\n"
+                    "Run `aws bedrock list-foundation-models` or "
+                    "`aws bedrock list-inference-profiles` to see "
                     "what your account / region can access."
                 ),
+                suggestion=suggestion,
             )
         return ModelValidationResult(
             valid=True,

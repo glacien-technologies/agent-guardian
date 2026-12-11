@@ -281,11 +281,18 @@ def test_ci_every_job_has_a_timeout() -> None:
 
 def test_ci_install_step_uses_dev_aws_otel_extras() -> None:
     data = _load_workflow("ci.yml")
-    steps_yaml = yaml.safe_dump(data["jobs"]["test"]["steps"])
+    steps = data["jobs"]["test"]["steps"]
+    steps_yaml = yaml.safe_dump(steps)
+    run_cmds = "\n".join(str(s.get("run", "")) for s in steps)
     # Single install step now that Windows is dropped (Guardian backlog QA-038).
-    # ``--extra aws`` lights up the Bedrock provider tests; ``--extra otel``
-    # lights up the OTEL active-path observer tests under tests/unit/test_obs_otel.py.
-    assert "uv sync --extra dev --extra aws --extra otel" in steps_yaml
+    # Syncs all supported extras (except vulnerable examples-crewai) so Bedrock,
+    # GCP, Azure, OTEL, WebSocket, gRPC, browser, AgentDojo, and examples all run.
+    expected = (
+        "uv sync --extra dev --extra aws --extra gcp --extra azure "
+        "--extra otel --extra ws --extra grpc --extra browser "
+        "--extra agentdojo --extra examples"
+    )
+    assert expected in run_cmds
     # No Windows-conditional branch should remain on the test job.
     assert "runner.os == 'Windows'" not in steps_yaml
     assert "pdf-fallback" not in steps_yaml

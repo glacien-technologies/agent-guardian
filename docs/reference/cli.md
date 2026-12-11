@@ -276,6 +276,9 @@ or duplicate spellings).
 | `--max-low` | Fail the gate when the LOW-finding count exceeds this ceiling. |
 | `--output` | One or more output formats (`json`, `sarif`, `junit`, `md`, `pdf`). |
 | `--output-path` | Directory to write report artefacts to. |
+| `--redact-pii` / `--no-redact-pii` | Redact PII and credentials in outputs (enabled by default). |
+| `--sign-evidence` / `--no-sign-evidence` | Sign emitted evidence reports with DSSE/KMS + legacy signatures (enabled by default). |
+| `--kms-key-id` | Optional AWS KMS key ID or ARN used to sign DSSE evidence envelopes. |
 | `--no-tui` | Disable the interactive TUI; emit plain logs only. |
 | `--legacy-board` | Render the legacy swarm board instead of the Executive dashboard. |
 | `--config` | Path to a YAML / TOML config to merge over CLI flags. |

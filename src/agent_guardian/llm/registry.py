@@ -82,7 +82,7 @@ def parse_model_spec(spec: str) -> ProviderSpec:
         model_and_quals = remainder
     else:
         lowered = raw.lower()
-        if lowered.startswith(("gpt-", "o1", "o3")):
+        if lowered.startswith(("gpt-", "o1", "o3", "o4")):
             provider = "openai"
         elif lowered.startswith("claude-"):
             provider = "anthropic"

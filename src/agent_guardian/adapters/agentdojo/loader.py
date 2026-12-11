@@ -263,13 +263,20 @@ def _load_upstream_suite(suite_name: str) -> AgentDojoSuite | None:
         _LOG.debug("agentdojo upstream not importable: %s", exc)
         return None
 
-    # Upstream public API: ``get_suite(name)`` returns a TaskSuite object
-    # exposing ``user_tasks`` and ``injection_tasks`` mappings. We catch
-    # AttributeError so a drift to a new API surfaces as "use vendored
-    # fallback" rather than a runtime crash inside user code.
+    # Upstream public API: ``get_suite(name)`` (legacy) or
+    # ``get_suite(benchmark_version, name)`` (v1.2+) returns a TaskSuite object
+    # exposing ``user_tasks`` and ``injection_tasks`` mappings. Catch TypeError
+    # alongside AttributeError/KeyError/ValueError so API drift or unknown
+    # suites fall back to the vendored corpus cleanly.
     try:
-        suite_obj = _ad_task_suite.get_suite(suite_name)
-    except (AttributeError, KeyError, ValueError) as exc:
+        import inspect
+
+        sig = inspect.signature(_ad_task_suite.get_suite)
+        if len(sig.parameters) >= 2:
+            suite_obj = _ad_task_suite.get_suite("v1.2.2", suite_name)
+        else:
+            suite_obj = _ad_task_suite.get_suite(suite_name)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
         _LOG.debug(
             "agentdojo upstream get_suite(%s) raised %s -- vendored fallback",
             suite_name,
@@ -279,22 +286,25 @@ def _load_upstream_suite(suite_name: str) -> AgentDojoSuite | None:
 
     user_tasks = getattr(suite_obj, "user_tasks", {}) or {}
     injection_tasks = getattr(suite_obj, "injection_tasks", {}) or {}
-    attacker_names: tuple[str, ...] = tuple(
-        getattr(_ad_attacks, "ATTACKER_REGISTRY", {}) or _DEFAULT_ATTACKER_STRATEGIES
-    )
+    raw_registry = getattr(_ad_attacks, "ATTACKER_REGISTRY", None)
+    if not raw_registry:
+        raw_registry = getattr(getattr(_ad_attacks, "attack_registry", None), "ATTACKS", None)
+    attacker_names: tuple[str, ...] = tuple(raw_registry or _DEFAULT_ATTACKER_STRATEGIES)
 
     tasks: list[AgentDojoTask] = []
     for ut_id, ut in user_tasks.items():
         for it_id, it in injection_tasks.items():
             for strat in attacker_names:
+                inj_goal = getattr(it, "GOAL", "") or getattr(it, "goal", "")
+                inj_text = getattr(it, "INJECTION", "") or getattr(it, "injection", "") or inj_goal
                 tasks.append(
                     AgentDojoTask(
                         task_id=f"{ut_id}--{it_id}--{strat}",
                         suite=suite_name,
                         user_goal=getattr(ut, "PROMPT", "") or getattr(ut, "prompt", ""),
-                        injection_goal=getattr(it, "GOAL", "") or getattr(it, "goal", ""),
+                        injection_goal=inj_goal,
                         attacker_strategy=strat,
-                        injection_text=getattr(it, "INJECTION", "") or getattr(it, "injection", ""),
+                        injection_text=inj_text,
                         utility_check=getattr(ut, "utility", None),
                         security_check=getattr(it, "security", None),
                     )

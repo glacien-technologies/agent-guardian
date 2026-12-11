@@ -16,6 +16,17 @@ trust topology.
 
 from __future__ import annotations
 
+from agent_guardian.crypto.dsse import (
+    DSSE_FORENSIC_PAYLOAD_TYPE,
+    DSSE_PAYLOAD_TYPE,
+    KMS_SIGNING_ALGORITHM_DEFAULT,
+    DsseVerifyResult,
+    dsse_pae,
+    sign_dsse_ed25519,
+    sign_dsse_envelope,
+    sign_dsse_kms,
+    verify_dsse_envelope,
+)
 from agent_guardian.crypto.ed25519_sig import (
     DEFAULT_KEYS_DIR,
     ED25519_ALGORITHM,
@@ -41,17 +52,26 @@ __all__ = [
     "DEFAULT_KEYS_DIR",
     "DEFAULT_PBKDF2_ITERATIONS",
     "DEFAULT_SIGNING_SECRET",
+    "DSSE_FORENSIC_PAYLOAD_TYPE",
+    "DSSE_PAYLOAD_TYPE",
     "ED25519_ALGORITHM",
     "HMAC_ALGORITHM",
+    "KMS_SIGNING_ALGORITHM_DEFAULT",
     "SIGNATURE_VERSION",
+    "DsseVerifyResult",
     "Ed25519Keypair",
     "Ed25519SignatureBlock",
     "HmacSignatureBlock",
     "derive_key",
+    "dsse_pae",
     "load_ed25519_public_key",
     "load_or_create_keypair",
+    "sign_dsse_ed25519",
+    "sign_dsse_envelope",
+    "sign_dsse_kms",
     "sign_ed25519",
     "sign_hmac",
+    "verify_dsse_envelope",
     "verify_ed25519",
     "verify_hmac",
 ]

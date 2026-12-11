@@ -22,6 +22,7 @@ from agent_guardian.adapters.http_shapes.base import (
     register_shape,
 )
 from agent_guardian.adapters.prompt import PromptAdapter
+from agent_guardian.adapters.sandbox.strands_box import StrandsBoxAdapter
 from agent_guardian.agents.a2a import A2AAgent
 from agent_guardian.agents.base import (
     AgentBudget,
@@ -279,6 +280,7 @@ __all__ = [
     "SeverityBand",
     "SharedMemory",
     "StrandsAdapter",
+    "StrandsBoxAdapter",
     "Strategy",
     "StrategyContext",
     "StrategyDone",

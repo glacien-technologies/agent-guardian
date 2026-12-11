@@ -42,7 +42,7 @@ jobs:
       - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
         with:
           enable-cache: true
-      - run: uv sync --extra dev
+      - run: uv sync --extra dev --extra aws --extra gcp --extra azure --extra otel --extra ws --extra grpc --extra browser --extra agentdojo --extra examples
       - run: uv run ruff check .
       - run: uv run ruff format --check .
   type:
@@ -53,7 +53,7 @@ jobs:
       - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
         with:
           enable-cache: true
-      - run: uv sync --extra dev
+      - run: uv sync --extra dev --extra aws --extra gcp --extra azure --extra otel --extra ws --extra grpc --extra browser --extra agentdojo --extra examples
       - run: uv run mypy src/agent_guardian
   test:
     # Per-PR test matrix: ubuntu only across all supported Python versions.
@@ -90,7 +90,7 @@ jobs:
       # whole active suite silently, which means a regression in the GenAI
       # span emission path slips through CI undetected (cluster fix item P2).
       - name: Install deps
-        run: uv sync --extra dev --extra aws --extra otel
+        run: uv sync --extra dev --extra aws --extra gcp --extra azure --extra otel --extra ws --extra grpc --extra browser --extra agentdojo --extra examples
       - run: uv run pytest --cov=agent_guardian --cov-report=xml --cov-report=term --cov-fail-under=90
       - uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f  # v6
         # Standard §11.1 — single canonical Codecov upload. Gate on the
@@ -123,7 +123,7 @@ jobs:
           enable-cache: true
       - run: uv python install ${{ matrix.python-version }}
       - name: Install deps
-        run: uv sync --extra dev --extra aws --extra otel
+        run: uv sync --extra dev --extra aws --extra gcp --extra azure --extra otel --extra ws --extra grpc --extra browser --extra agentdojo --extra examples
       - run: uv run pytest --cov=agent_guardian --cov-report=term --cov-fail-under=90
   licenses:
     runs-on: ubuntu-latest
@@ -133,7 +133,7 @@ jobs:
       - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
         with:
           enable-cache: true
-      - run: uv sync --extra dev
+      - run: uv sync --extra dev --extra aws --extra gcp --extra azure --extra otel --extra ws --extra grpc --extra browser --extra agentdojo --extra examples
       - name: Inventory installed licenses
         run: uv run pip-licenses --format=plain --with-system | tee licenses.txt
       - name: Reject copyleft transitive dependencies
@@ -160,7 +160,7 @@ jobs:
       - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
         with:
           enable-cache: true
-      - run: uv sync --extra dev
+      - run: uv sync --extra dev --extra aws --extra gcp --extra azure --extra otel --extra ws --extra grpc --extra browser --extra agentdojo --extra examples
       - name: Run bandit (Python SAST)
         # ``-ll`` = report low+, ``-iii`` = high-confidence only.
         # The build fails on any high-severity, high-confidence finding.

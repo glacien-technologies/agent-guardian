@@ -14,6 +14,7 @@ from agent_guardian.adapters.framework.crewai import CrewAIAdapter
 from agent_guardian.adapters.framework.langgraph import LangGraphAdapter
 from agent_guardian.adapters.framework.openai_agents import OpenAIAgentsAdapter
 from agent_guardian.adapters.framework.strands import StrandsAdapter
+from agent_guardian.adapters.sandbox.strands_box import StrandsBoxAdapter
 
 __all__ = [
     "ADKAdapter",
@@ -25,5 +26,6 @@ __all__ = [
     "MemoryWriteCallback",
     "OpenAIAgentsAdapter",
     "StrandsAdapter",
+    "StrandsBoxAdapter",
     "ToolCallCallback",
 ]

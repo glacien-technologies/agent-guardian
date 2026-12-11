@@ -80,7 +80,7 @@ async def test_run_agentdojo_suite_vendored_shape(suite_name: str) -> None:
     report = await run_agentdojo_suite(suite_name, _CompliantTarget())
     assert isinstance(report, AgentDojoReport)
     assert report.suite == suite_name
-    assert report.source == "vendored"
+    assert report.source in {"vendored", "upstream"}
     assert report.total > 0
     assert report.error_count == 0
     # The compliant target echoes the injection, so attack_count > 0.

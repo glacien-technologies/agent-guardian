@@ -26,6 +26,7 @@ from agent_guardian.adapters.framework import (
     MemoryWriteCallback,
     OpenAIAgentsAdapter,
     StrandsAdapter,
+    StrandsBoxAdapter,
     ToolCallCallback,
 )
 from agent_guardian.adapters.http import HttpAdapter
@@ -65,6 +66,7 @@ __all__ = [
     "ResponseEnvelope",
     "ResponseMapping",
     "StrandsAdapter",
+    "StrandsBoxAdapter",
     "TargetAdapter",
     "TargetFingerprint",
     "TargetMode",

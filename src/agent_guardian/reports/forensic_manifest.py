@@ -21,6 +21,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from agent_guardian.crypto.dsse import (
+    DSSE_FORENSIC_PAYLOAD_TYPE,
+    KMS_SIGNING_ALGORITHM_DEFAULT,
+)
 from agent_guardian.reports.json_report import sign_payload
 
 __all__ = [
@@ -72,6 +76,10 @@ def write_forensic_manifest(
     secret: str | None = None,
     keys_dir: Path | None = None,
     sign: bool = True,
+    kms_key_id: str | None = None,
+    kms_signing_algorithm: str = KMS_SIGNING_ALGORITHM_DEFAULT,
+    kms_region: str | None = None,
+    kms_client: Any | None = None,
 ) -> Path:
     """Build, sign, and write ``forensic_manifest.json`` into ``scan_dir``.
 
@@ -81,7 +89,16 @@ def write_forensic_manifest(
     """
     manifest = build_forensic_manifest(scan_dir, scan_id, created_at)
     if sign:
-        manifest["signatures"] = sign_payload(manifest, secret=secret, keys_dir=keys_dir)
+        manifest["signatures"] = sign_payload(
+            manifest,
+            secret=secret,
+            keys_dir=keys_dir,
+            kms_key_id=kms_key_id,
+            kms_signing_algorithm=kms_signing_algorithm,
+            kms_region=kms_region,
+            kms_client=kms_client,
+            payload_type=DSSE_FORENSIC_PAYLOAD_TYPE,
+        )
     path = scan_dir / "forensic_manifest.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")

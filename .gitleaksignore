@@ -45,3 +45,6 @@ f16714a4663fdebd37705d1b68b7ea8c64e03b8f:tests/unit/test_obs_otel.py:generic-api
 77c521516afe4e972d13512a04703e7b60079574:tests/unit/test_report_json.py:github-pat:343
 060f477ce8d4228d3d1cd05ef8832b2565d0a613:tests/unit/test_logging_setup.py:aws-access-token:13
 2065041face277697d474cac52ec3f3cf97f8c1c:docs/superpowers/plans/2026-07-17-aws-bedrock-release-hardening.md:aws-access-token:43
+919e4d5e6397059c91ddf227943c19c11b3505d2:docs/superpowers/plans/2026-07-17-aws-bedrock-release-hardening.md:aws-access-token:43
+919e4d5e6397059c91ddf227943c19c11b3505d2:tests/unit/test_logging_setup.py:aws-access-token:13
+f3568f343ee64c0417dc5b528b60411a0630f80e:tests/unit/test_transport_factory.py:generic-api-key:85
