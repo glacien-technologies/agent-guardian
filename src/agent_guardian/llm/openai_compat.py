@@ -46,6 +46,46 @@ __all__ = ["OpenAICompatClient"]
 
 _LOG = logging.getLogger(__name__)
 
+_LEGACY_MAX_TOKENS_PREFIXES: tuple[str, ...] = (
+    "gpt-3.5",
+    "gpt-4-turbo",
+    "gpt-4-0",
+    "gpt-4-32k",
+    "text-",
+    "davinci",
+    "babbage",
+)
+
+
+def _uses_max_completion_tokens(provider: str, model: str) -> bool:
+    """Return ``True`` when the target model expects ``max_completion_tokens``.
+
+    Modern OpenAI models (o-series reasoning, GPT-4o / GPT-4.1 / GPT-5+ / GPT-6+)
+    and Azure OpenAI deployments accept ``max_completion_tokens`` (and reasoning /
+    GPT-5+ / GPT-6+ endpoints reject deprecated ``max_tokens``). Legacy models
+    (``gpt-3.5-turbo``, ``gpt-4``, ``gpt-4-turbo``) and non-OpenAI gateway
+    models (Llama, DeepSeek, Mixtral on Groq/Together/Fireworks/vLLM) keep
+    ``max_tokens``.
+    """
+    bare = model.strip().lower()
+    if "/" in bare:
+        bare = bare.rsplit("/", 1)[-1]
+    if ":" in bare:
+        bare = bare.split(":", 1)[-1]
+
+    # Reasoning o-series (o1, o3, o4...) and GPT-5+ / GPT-6+ always require
+    # max_completion_tokens across OpenAI, Azure, and OpenAI-compat gateways.
+    if bare == "o1" or bare.startswith(
+        ("o1-", "o3", "o4", "gpt-5", "gpt-6", "gpt-7", "gpt-8", "gpt-9")
+    ):
+        return True
+
+    if provider in {"openai", "azure"}:
+        return not (bare == "gpt-4" or bare.startswith(_LEGACY_MAX_TOKENS_PREFIXES))
+
+    return False
+
+
 # OpenAI → our FinishReason normalisation table. Shared by every
 # OpenAI-compatible gateway; unknown reasons collapse to ``stop``.
 _FINISH_REASON_MAP = {
@@ -87,10 +127,15 @@ class OpenAICompatClient(BaseLLM):
         self._extra_headers = dict(extra_headers or {})
 
     def _build_payload(self, request: LLMRequest) -> dict[str, Any]:
+        token_key = (
+            "max_completion_tokens"
+            if _uses_max_completion_tokens(self.provider, request.model)
+            else "max_tokens"
+        )
         payload: dict[str, Any] = {
             "model": request.model,
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-            "max_tokens": request.max_tokens,
+            token_key: request.max_tokens,
             "temperature": request.temperature,
         }
         if request.seed is not None:

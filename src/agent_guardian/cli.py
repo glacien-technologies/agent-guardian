@@ -705,7 +705,17 @@ def _render_scan(scan: Scan, output_format: str) -> str:
     return emit_markdown(scan)
 
 
-def _write_report(scan: Scan, output_format: str, path: Path) -> None:
+def _write_report(
+    scan: Scan,
+    output_format: str,
+    path: Path,
+    *,
+    redact: bool = True,
+    sign: bool = True,
+    kms_key_id: str | None = None,
+    kms_signing_algorithm: str = "ECDSA_SHA_256",
+    kms_region: str | None = None,
+) -> None:
     """Persist the chosen report format at ``path``."""
     if output_format not in _ALL_FORMATS:
         raise typer.BadParameter(
@@ -716,34 +726,42 @@ def _write_report(scan: Scan, output_format: str, path: Path) -> None:
     if output_format == "json":
         from agent_guardian.reports.json_report import write_json
 
-        write_json(scan, path)
+        write_json(
+            scan,
+            path,
+            redact_pii=redact,
+            sign=sign,
+            kms_key_id=kms_key_id,
+            kms_signing_algorithm=kms_signing_algorithm,
+            kms_region=kms_region,
+        )
         return
     if output_format == "sarif":
         from agent_guardian.reports.sarif import write_sarif
 
-        write_sarif(scan, path)
+        write_sarif(scan, path, redact=redact)
         return
     if output_format == "junit":
         from agent_guardian.reports.junit import write_junit
 
-        write_junit(scan, path)
+        write_junit(scan, path, redact=redact)
         return
     if output_format == "md":
         from agent_guardian.reports.markdown import write_markdown
 
-        write_markdown(scan, path)
+        write_markdown(scan, path, redact=redact)
         return
     if output_format == "gitlab":
         # GitLab Code Quality report (Code Climate JSON subset). Lazily import
         # the emitter shipped by the GitLab agent.
         from agent_guardian.reports.codeclimate import write_codeclimate
 
-        write_codeclimate(scan, path)
+        write_codeclimate(scan, path, redact=redact)
         return
     # pdf
     from agent_guardian.reports.pdf import write_pdf
 
-    write_pdf(scan, path)
+    write_pdf(scan, path, redact=redact)
 
 
 # ---------------------------------------------------------------------------
@@ -1583,15 +1601,28 @@ def verify(
             "from the environment. The public default secret is never accepted on verify."
         ),
     ),
+    kms_key_id: str | None = typer.Option(
+        None,
+        "--kms-key-id",
+        help=(
+            "Pinned AWS KMS key ID or ARN used to verify DSSE/KMS evidence "
+            "signatures via AWS KMS Verify."
+        ),
+    ),
+    kms_region: str | None = typer.Option(
+        None,
+        "--kms-region",
+        help="Optional AWS region override for KMS signature verification.",
+    ),
 ) -> None:
-    """Verify HMAC-SHA256 + Ed25519 signatures on a JSON report.
+    """Verify HMAC-SHA256, Ed25519, and DSSE/KMS signatures on a JSON report.
 
     Verification fails closed: a signature alone proves only that the bytes
     were not tampered (integrity), not *who* signed them. To report a green
     (OK) result you must supply a trust anchor -- a pinned Ed25519 public key
-    (``--pubkey`` / ``--pubkey-file``) and/or a real HMAC secret (``--secret``
-    or ``AGENT_GUARDIAN_SIGNING_SECRET``). Without an anchor the report is shown
-    as UNANCHORED and the command exits non-zero.
+    (``--pubkey`` / ``--pubkey-file``), a pinned AWS KMS key (``--kms-key-id``),
+    and/or a real HMAC secret (``--secret`` or ``AGENT_GUARDIAN_SIGNING_SECRET``).
+    Without an anchor the report is shown as UNANCHORED and exits non-zero.
     """
     if not path.exists():
         typer.echo(f"path not found: {path}", err=True)
@@ -1652,7 +1683,9 @@ def verify(
     # falls back to AGENT_GUARDIAN_SIGNING_SECRET, but resolving here lets us
     # tell the operator clearly whether *any* anchor was supplied.
     hmac_secret = secret if secret is not None else os.environ.get("AGENT_GUARDIAN_SIGNING_SECRET")
-    anchor_supplied = expected_pubkey is not None or hmac_secret is not None
+    anchor_supplied = (
+        expected_pubkey is not None or hmac_secret is not None or kms_key_id is not None
+    )
 
     from agent_guardian.reports.json_report import verify_signatures
 
@@ -1660,6 +1693,8 @@ def verify(
         path,
         expected_ed25519_pubkey=expected_pubkey,
         expected_hmac_secret=hmac_secret,
+        expected_kms_key_id=kms_key_id,
+        kms_region=kms_region,
     )
     typer.echo(f"schema:       {'OK' if result.schema_ok else 'FAIL'}")
     # QA-G17 (2026-06-03) — distinguish the HMAC channel's three states so
@@ -1682,12 +1717,17 @@ def verify(
         hmac_label = "FAIL"
     typer.echo(f"HMAC-SHA256:  {hmac_label}")
     typer.echo(f"Ed25519:      {'OK' if result.ed25519_valid else 'FAIL'}")
+    if result.dsse_valid or result.dsse_anchor_failed:
+        typer.echo(f"DSSE:         {'OK' if result.dsse_valid else 'FAIL'}")
+    if kms_key_id is not None or result.kms_valid:
+        typer.echo(f"AWS KMS:      {'OK' if result.kms_valid else 'FAIL'}")
     typer.echo(f"trust anchor: {'PINNED' if result.anchored else 'UNANCHORED'}")
     if not anchor_supplied:
         typer.echo(
             "provenance UNVERIFIED: no trust anchor supplied. A signed report only "
             "proves the bytes were not tampered, not who produced it. Pass --pubkey / "
-            "--pubkey-file (Ed25519) and/or --secret (HMAC) to establish provenance.",
+            "--pubkey-file (Ed25519), --kms-key-id (AWS KMS), and/or --secret (HMAC) "
+            "to establish provenance.",
             err=True,
         )
     if result.error:
@@ -3590,6 +3630,31 @@ def scan(
             "stays intact."
         ),
     ),
+    redact_pii: bool | None = typer.Option(
+        None,
+        "--redact-pii/--no-redact-pii",
+        help=(
+            "Scrub PII and secrets from emitted reports (default: enabled, or "
+            "AGENT_GUARDIAN_REDACT_PII=0 to opt out)."
+        ),
+    ),
+    sign_evidence: bool | None = typer.Option(
+        None,
+        "--sign-evidence/--no-sign-evidence",
+        help=(
+            "Sign emitted JSON reports and forensic manifests with Ed25519, "
+            "HMAC, and DSSE (plus AWS KMS when --kms-key-id is configured). "
+            "Default: enabled (output.sign_evidence)."
+        ),
+    ),
+    kms_key_id: str | None = typer.Option(
+        None,
+        "--kms-key-id",
+        help=(
+            "AWS KMS asymmetric signing key ID or ARN for DSSE evidence signing "
+            "(or set AGENT_GUARDIAN_KMS_KEY_ID)."
+        ),
+    ),
 ) -> None:
     """Run an adversarial swarm scan against a target."""
     # v1.1 -- validate --mode before anything expensive (target load,
@@ -3706,6 +3771,9 @@ def scan(
                 yes=yes,
                 no_plan=no_plan,
                 open_browser=open_browser,
+                redact_pii=redact_pii,
+                sign_evidence=sign_evidence,
+                kms_key_id=kms_key_id,
             )
         )
     except KeyboardInterrupt:
@@ -3762,6 +3830,9 @@ async def _run_scan(
     no_plan: bool = False,
     legacy_board: bool = False,
     open_browser: bool = True,
+    redact_pii: bool | None = None,
+    sign_evidence: bool | None = None,
+    kms_key_id: str | None = None,
 ) -> int:
     # 1. Config layer -- file + defaults.
     try:
@@ -4225,6 +4296,9 @@ async def _run_scan(
                 or getattr(auto_serve_result, "reused", False)
             ),
             open_browser=open_browser,
+            redact_pii=redact_pii,
+            sign_evidence=sign_evidence,
+            kms_key_id=kms_key_id,
         )
     finally:
         # Grace period: keep the dashboard alive so the operator can click
@@ -4289,6 +4363,9 @@ async def _run_scan_inner(
     dashboard_url: str | None = None,
     auto_serve_spawned: bool = False,
     open_browser: bool = True,
+    redact_pii: bool | None = None,
+    sign_evidence: bool | None = None,
+    kms_key_id: str | None = None,
 ) -> int:
     """Run the scan body. Extracted from ``_run_scan`` so the auto-serve
     context manager (QA-009) cleanly wraps every ``return EXIT_X`` exit
@@ -4835,11 +4912,34 @@ async def _run_scan_inner(
         stem = output_path.with_suffix("") if output_path.suffix else output_path
         return Path(f"{stem}.{fmt}")
 
+    from agent_guardian.reports.json_report import _resolve_redact, write_json
+
+    if redact_pii is not None:
+        effective_redact = redact_pii
+    elif os.environ.get("AGENT_GUARDIAN_REDACT_PII") is not None:
+        effective_redact = _resolve_redact(None)
+    else:
+        effective_redact = cfg.output.redact_pii
+
+    effective_sign = sign_evidence if sign_evidence is not None else cfg.output.sign_evidence
+    effective_kms_key = (
+        kms_key_id or cfg.output.kms_key_id or os.environ.get("AGENT_GUARDIAN_KMS_KEY_ID")
+    )
+
     emitted_paths: list[Path] = []
     for fmt in requested_formats:
         per_path = _resolve_per_format_path(fmt)
         try:
-            _write_report(scan_result, fmt, per_path)
+            _write_report(
+                scan_result,
+                fmt,
+                per_path,
+                redact=effective_redact,
+                sign=effective_sign,
+                kms_key_id=effective_kms_key,
+                kms_signing_algorithm=cfg.output.kms_signing_algorithm,
+                kms_region=cfg.output.kms_region,
+            )
         except typer.BadParameter as exc:
             typer.echo(f"output format error ({fmt}): {exc}", err=True)
             return EXIT_CONFIG
@@ -4871,10 +4971,16 @@ async def _run_scan_inner(
     # Persist the canonical scan.json (signed + redacted + schema-stamped) for
     # later `report` / `verify` / `publish` calls. The raw, unsigned model dump
     # is kept alongside as scan.raw.json for debugging only.
-    from agent_guardian.reports.json_report import write_json
-
     try:
-        write_json(scan_result, scan_dir / "scan.json")
+        write_json(
+            scan_result,
+            scan_dir / "scan.json",
+            redact_pii=effective_redact,
+            sign=effective_sign,
+            kms_key_id=effective_kms_key,
+            kms_signing_algorithm=cfg.output.kms_signing_algorithm,
+            kms_region=cfg.output.kms_region,
+        )
     except Exception as exc:
         typer.echo(f"could not persist canonical scan.json: {type(exc).__name__}: {exc}", err=True)
         return EXIT_CONFIG
@@ -5032,7 +5138,15 @@ async def _run_scan_inner(
     try:
         from agent_guardian.reports.forensic_manifest import write_forensic_manifest
 
-        _mpath = write_forensic_manifest(scan_dir, scan_id, scan_result.created_at.isoformat())
+        _mpath = write_forensic_manifest(
+            scan_dir,
+            scan_id,
+            scan_result.created_at.isoformat(),
+            sign=effective_sign,
+            kms_key_id=effective_kms_key,
+            kms_signing_algorithm=cfg.output.kms_signing_algorithm,
+            kms_region=cfg.output.kms_region,
+        )
         typer.echo(f"forensic:  {_mpath}  (signed digests of the evidence trail)", err=True)
     except Exception as exc:  # pragma: no cover — defensive, never fail a scan
         typer.echo(f"note: forensic manifest skipped: {type(exc).__name__}: {exc}", err=True)

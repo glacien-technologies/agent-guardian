@@ -24,7 +24,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -72,10 +74,61 @@ __all__ = [
     "BEDROCK_HOST_TEMPLATE",
     "BedrockClient",
     "build_bedrock_payload",
+    "is_inference_profile_id",
     "map_bedrock_response",
+    "normalize_bedrock_model_id",
+    "parse_bedrock_arn",
 ]
 
 BEDROCK_HOST_TEMPLATE = "bedrock-runtime.{region}.amazonaws.com"
+
+_INFERENCE_PROFILE_PREFIXES = ("global.", "us.", "eu.", "apac.", "jp.", "au.")
+_BEDROCK_ARN_RE = re.compile(
+    r"^arn:[^:]+:bedrock:(?P<region>[a-z0-9-]*):(?P<account>[^:]*):"
+    r"(?P<resource_type>foundation-model|inference-profile|application-inference-profile|prompt-router)"
+    r"/(?P<resource_id>.+)$"
+)
+
+
+def parse_bedrock_arn(model_id: str) -> tuple[str, str, str] | None:
+    """Parse a Bedrock model or inference-profile ARN.
+
+    Returns ``(resource_type, region, resource_id)`` when ``model_id`` is a
+    recognised Bedrock ARN, else ``None``.
+    """
+    raw = model_id[len("bedrock:") :] if model_id.startswith("bedrock:") else model_id
+    match = _BEDROCK_ARN_RE.fullmatch(raw.strip())
+    if match is None:
+        return None
+    return (
+        match.group("resource_type"),
+        match.group("region"),
+        match.group("resource_id"),
+    )
+
+
+def is_inference_profile_id(model_id: str) -> bool:
+    """Return ``True`` for regional/global inference profile IDs or ARNs."""
+    raw = model_id[len("bedrock:") :] if model_id.startswith("bedrock:") else model_id
+    raw = raw.strip()
+    parsed = parse_bedrock_arn(raw)
+    if parsed is not None:
+        resource_type, _, resource_id = parsed
+        if resource_type in {"inference-profile", "application-inference-profile"}:
+            return True
+        return resource_id.lower().startswith(_INFERENCE_PROFILE_PREFIXES)
+    return raw.lower().startswith(_INFERENCE_PROFILE_PREFIXES)
+
+
+def normalize_bedrock_model_id(model_id: str) -> str:
+    """Strip ``bedrock:`` and extract the trailing profile/model ID from an ARN."""
+    raw = model_id[len("bedrock:") :] if model_id.startswith("bedrock:") else model_id
+    raw = raw.strip()
+    parsed = parse_bedrock_arn(raw)
+    if parsed is not None:
+        return parsed[2]
+    return raw
+
 
 _FINISH_REASON_MAP = {
     "end_turn": "stop",
@@ -93,7 +146,7 @@ _FINISH_REASON_MAP = {
 _ACCESS_DENIED_HINT = (
     "Bedrock model access not enabled. Visit "
     "https://console.aws.amazon.com/bedrock/home -> Model access and "
-    "request the Anthropic Claude family for your region."
+    "request access to the model or inference profile for your region."
 )
 
 
@@ -192,9 +245,14 @@ def _raise_for_bedrock_status(resp: httpx.Response) -> None:
     detail = f"{code}: {message}" if code else f"{resp.status_code} {resp.text}"
 
     # Body-level typed errors take precedence.
-    if code == "AccessDeniedException":
+    if code in ("AccessDeniedException", "UnauthorizedException"):
         raise LLMAuthError(f"bedrock: {_ACCESS_DENIED_HINT} ({message})")
-    if code in ("ThrottlingException", "TooManyRequestsException", "ServiceQuotaExceededException"):
+    if code in (
+        "ThrottlingException",
+        "TooManyRequestsException",
+        "ServiceQuotaExceededException",
+        "ProvisionedThroughputExceededException",
+    ):
         retry_after_hdr = resp.headers.get("retry-after")
         retry_after: float | None = None
         if retry_after_hdr is not None:
@@ -208,7 +266,7 @@ def _raise_for_bedrock_status(resp: httpx.Response) -> None:
                 retry_after = None
         _LOG.warning("bedrock rate limited (code=%s retry_after=%s)", code, retry_after)
         raise LLMRateLimitError(f"bedrock: rate limited ({detail})", retry_after=retry_after)
-    if code == "ValidationException":
+    if code in ("ValidationException", "InvalidRequestException"):
         raise LLMPermanentError(f"bedrock: validation failed: {detail}")
     if code == "ModelTimeoutException":
         raise LLMTimeoutError(f"bedrock: model timeout: {detail}")
@@ -216,6 +274,9 @@ def _raise_for_bedrock_status(resp: httpx.Response) -> None:
         "ServiceUnavailableException",
         "ModelStreamErrorException",
         "InternalServerException",
+        "ModelNotReadyException",
+        "ModelErrorException",
+        "ConflictException",
     ):
         raise LLMTransientError(f"bedrock: transient: {detail}")
     if code == "ResourceNotFoundException":
@@ -300,6 +361,7 @@ class BedrockClient(BaseLLM):
             client=client,
         )
         self.region = resolved_region
+        self._custom_base_url = base_url
         self._profile = profile
 
         try:
@@ -329,12 +391,11 @@ class BedrockClient(BaseLLM):
 
     def pricing_model_spec(self, request: LLMRequest) -> str:
         """Return the provider-qualified Bedrock model used for pricing."""
-        model = request.model
-        if model.startswith("bedrock:"):
-            model = model[len("bedrock:") :]
-        return f"bedrock:{model}"
+        return f"bedrock:{normalize_bedrock_model_id(request.model)}"
 
-    def _build_signed_headers(self, url: str, body_json: str) -> dict[str, str]:
+    def _build_signed_headers(
+        self, url: str, body_json: str, *, region: str | None = None
+    ) -> dict[str, str]:
         """Sign the request body for ``url`` and return the headers to send.
 
         Builds a fresh :class:`AWSRequest` per call so the SigV4 timestamp
@@ -353,8 +414,13 @@ class BedrockClient(BaseLLM):
             data=body_json,
             headers={"Content-Type": "application/json"},
         )
+        signer = (
+            self._signer
+            if region is None or region == self.region
+            else SigV4Auth(self._credentials, "bedrock", region)
+        )
         try:
-            self._signer.add_auth(aws_request)
+            signer.add_auth(aws_request)
         except (NoCredentialsError, BotoCoreError) as exc:
             raise LLMAuthError(f"bedrock: AWS credential refresh failed: {exc}") from exc
         # ``aws_request.headers`` is a botocore HTTPHeaders mapping; httpx
@@ -373,8 +439,23 @@ class BedrockClient(BaseLLM):
         bedrock_model_id = request.model
         if bedrock_model_id.startswith("bedrock:"):
             bedrock_model_id = bedrock_model_id[len("bedrock:") :]
-        url = f"{(self.base_url or '').rstrip('/')}/model/{bedrock_model_id}/converse"
-        headers = self._build_signed_headers(url, body_json)
+
+        parsed_arn = parse_bedrock_arn(bedrock_model_id)
+        target_region = self.region
+        target_base_url = (self.base_url or "").rstrip("/")
+        if parsed_arn is not None and parsed_arn[1] and self._custom_base_url is None:
+            target_region = parsed_arn[1]
+            target_base_url = f"https://{BEDROCK_HOST_TEMPLATE.format(region=target_region)}"
+
+        # Inference-profile / foundation-model ARNs contain '/' which must be
+        # URL-encoded in the Converse path; plain model IDs keep ':' verbatim.
+        encoded_model_id = (
+            quote(bedrock_model_id, safe="")
+            if "/" in bedrock_model_id or parsed_arn is not None
+            else bedrock_model_id
+        )
+        url = f"{target_base_url}/model/{encoded_model_id}/converse"
+        headers = self._build_signed_headers(url, body_json, region=target_region)
         # One coherent block per call (provider+model stamped once on the INFO
         # narration line emitted here); the full request out lands at DEBUG.
         # ``seed`` is not forwarded by this provider (see _maybe_warn_seed_ignored)

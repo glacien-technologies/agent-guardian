@@ -13,16 +13,35 @@ reproducibility receipt can include the evidence.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import os
+import signal
 import socket
 import threading
+import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from unittest.mock import patch
 
 import httpx
 
-__all__ = ["Sandbox", "SandboxPolicy", "SandboxViolation"]
+__all__ = [
+    "ProcessGroupBox",
+    "ProcessSandboxConfig",
+    "ProcessSandboxError",
+    "ProcessSandboxResult",
+    "ProcessSandboxTimeoutError",
+    "Sandbox",
+    "SandboxPolicy",
+    "SandboxViolation",
+    "aterminate_process_group",
+    "current_sandbox",
+    "process_group_alive",
+    "terminate_process_group",
+]
 
 _LOG = logging.getLogger(__name__)
 
@@ -312,3 +331,274 @@ def current_sandbox() -> Sandbox | None:
     holding the context-manager reference.
     """
     return _current()
+
+
+# ---------------------------------------------------------------------------
+# Out-of-process isolation (ProcessGroupBox — Strands Box / subprocess jail)
+# ---------------------------------------------------------------------------
+
+
+class ProcessSandboxError(RuntimeError):
+    """Raised when an isolated out-of-process sandbox execution fails."""
+
+
+class ProcessSandboxTimeoutError(SandboxViolation, TimeoutError):
+    """Raised when a sandboxed process group exceeds its wall-clock timeout."""
+
+    def __init__(self, message: str, *, pgid: int | None = None) -> None:
+        super().__init__(message)
+        self.pgid = pgid
+
+
+@dataclass(frozen=True)
+class ProcessSandboxConfig:
+    """Configuration for :class:`ProcessGroupBox`."""
+
+    timeout_seconds: float = 30.0
+    max_output_bytes: int = 1_048_576
+    grace_seconds: float = 0.2
+    cwd: str | None = None
+    env: Mapping[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeout_seconds <= 0:
+            raise ValueError("ProcessSandboxConfig.timeout_seconds must be > 0")
+        if self.max_output_bytes <= 0:
+            raise ValueError("ProcessSandboxConfig.max_output_bytes must be > 0")
+        if self.grace_seconds < 0:
+            raise ValueError("ProcessSandboxConfig.grace_seconds must be >= 0")
+
+
+@dataclass(frozen=True)
+class ProcessSandboxResult:
+    """Bounded capture result from one isolated process-group invocation."""
+
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    pgid: int | None = None
+
+
+def process_group_alive(pgid: int) -> bool:
+    """Return ``True`` if any process in POSIX process group ``pgid`` exists."""
+    if pgid <= 0 or not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def terminate_process_group(pgid: int, *, grace_seconds: float = 0.2) -> None:
+    """Synchronously terminate + hard-kill an entire POSIX process group."""
+    if pgid <= 0 or not hasattr(os, "killpg"):
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    while time.monotonic() < deadline and process_group_alive(pgid):
+        time.sleep(0.01)
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
+async def aterminate_process_group(
+    pgid: int,
+    proc: asyncio.subprocess.Process | None = None,
+    *,
+    grace_seconds: float = 0.2,
+) -> None:
+    """Terminate an isolated process group and reap the leader with zero orphans."""
+    if pgid > 0 and hasattr(os, "killpg"):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGTERM)
+
+    if proc is not None and proc.returncode is None and grace_seconds > 0:
+        with contextlib.suppress(TimeoutError, ProcessLookupError, ChildProcessError):
+            await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
+
+    if pgid > 0 and hasattr(os, "killpg"):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+
+    if proc is not None:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, ChildProcessError):
+                proc.kill()
+        with contextlib.suppress(ProcessLookupError, ChildProcessError):
+            await proc.wait()
+
+    # Wait briefly for kernel process-group teardown after SIGKILL so callers
+    # asserting zero orphans see an already-reaped process table.
+    if pgid > 0:
+        deadline = time.monotonic() + 0.5
+        while process_group_alive(pgid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+
+
+async def _read_bounded_stream(
+    stream: asyncio.StreamReader | None,
+    max_bytes: int,
+) -> tuple[bytes, bool]:
+    """Read ``stream`` to EOF while capping buffered bytes at ``max_bytes``."""
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    collected = 0
+    truncated = False
+    chunk_size = min(65_536, max_bytes)
+    while True:
+        chunk = await stream.read(chunk_size)
+        if not chunk:
+            break
+        remaining = max_bytes - collected
+        if remaining > 0:
+            take = chunk[:remaining]
+            chunks.append(take)
+            collected += len(take)
+            if len(chunk) > remaining:
+                truncated = True
+        else:
+            truncated = True
+    return b"".join(chunks), truncated
+
+
+class ProcessGroupBox:
+    """Out-of-process execution box with strict timeout and zero-orphan teardown.
+
+    Spawns every child in its own POSIX session (``start_new_session=True``)
+    so the child and all of its descendants share ``pgid == child.pid``.
+    Normal exit, timeout, cancellation, or context teardown kills the entire
+    process group via ``os.killpg`` and reaps the child.
+    """
+
+    def __init__(self, config: ProcessSandboxConfig | None = None) -> None:
+        self.config = config or ProcessSandboxConfig()
+        self._active: dict[int, asyncio.subprocess.Process] = {}
+        self._last_pgid: int | None = None
+
+    @property
+    def active_pgids(self) -> tuple[int, ...]:
+        return tuple(self._active.keys())
+
+    @property
+    def last_pgid(self) -> int | None:
+        return self._last_pgid
+
+    async def __aenter__(self) -> ProcessGroupBox:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
+
+    def __enter__(self) -> ProcessGroupBox:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close_sync()
+
+    def close_sync(self) -> None:
+        for pgid, proc in list(self._active.items()):
+            terminate_process_group(pgid, grace_seconds=self.config.grace_seconds)
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
+            self._active.pop(pgid, None)
+
+    async def aclose(self) -> None:
+        for pgid, proc in list(self._active.items()):
+            await aterminate_process_group(pgid, proc, grace_seconds=self.config.grace_seconds)
+            self._active.pop(pgid, None)
+
+    async def run(
+        self,
+        argv: Sequence[str],
+        *,
+        stdin_bytes: bytes | None = None,
+        timeout_seconds: float | None = None,
+        max_output_bytes: int | None = None,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> ProcessSandboxResult:
+        if not argv:
+            raise ValueError("ProcessGroupBox.run requires a non-empty argv sequence")
+        eff_timeout = (
+            timeout_seconds if timeout_seconds is not None else self.config.timeout_seconds
+        )
+        eff_max_bytes = (
+            max_output_bytes if max_output_bytes is not None else self.config.max_output_bytes
+        )
+        if eff_timeout <= 0:
+            raise ValueError("timeout_seconds must be > 0")
+        if eff_max_bytes <= 0:
+            raise ValueError("max_output_bytes must be > 0")
+
+        eff_cwd = cwd if cwd is not None else self.config.cwd
+        eff_env = (
+            dict(env)
+            if env is not None
+            else (dict(self.config.env) if self.config.env is not None else None)
+        )
+
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=eff_cwd,
+            env=eff_env,
+            start_new_session=True,
+        )
+        pgid = proc.pid
+        self._last_pgid = pgid
+        self._active[pgid] = proc
+
+        async def _communicate_bounded() -> tuple[bytes, bool, bytes, bool, int]:
+            if proc.stdin is not None:
+                try:
+                    if stdin_bytes:
+                        proc.stdin.write(stdin_bytes)
+                        await proc.stdin.drain()
+                    proc.stdin.close()
+                except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                    _LOG.debug("sandbox child closed stdin early: %s", exc)
+
+            (out, out_trunc), (err, err_trunc), rc = await asyncio.gather(
+                _read_bounded_stream(proc.stdout, eff_max_bytes),
+                _read_bounded_stream(proc.stderr, eff_max_bytes),
+                proc.wait(),
+            )
+            return out, out_trunc, err, err_trunc, rc
+
+        try:
+            stdout, out_trunc, stderr, err_trunc, rc = await asyncio.wait_for(
+                _communicate_bounded(),
+                timeout=eff_timeout,
+            )
+            return ProcessSandboxResult(
+                returncode=rc,
+                stdout=stdout,
+                stderr=stderr,
+                stdout_truncated=out_trunc,
+                stderr_truncated=err_trunc,
+                pgid=pgid,
+            )
+        except TimeoutError as exc:
+            await aterminate_process_group(pgid, proc, grace_seconds=self.config.grace_seconds)
+            raise ProcessSandboxTimeoutError(
+                f"sandboxed process group {pgid} exceeded {eff_timeout:.2f}s wall-clock timeout",
+                pgid=pgid,
+            ) from exc
+        except BaseException:
+            await aterminate_process_group(pgid, proc, grace_seconds=self.config.grace_seconds)
+            raise
+        finally:
+            # Always sweep any lingering background grandchildren in the same process group.
+            if process_group_alive(pgid) or proc.returncode is None:
+                await aterminate_process_group(pgid, proc, grace_seconds=self.config.grace_seconds)
+            self._active.pop(pgid, None)

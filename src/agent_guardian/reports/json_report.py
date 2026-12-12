@@ -1,15 +1,13 @@
 """JSON report emitter — primary machine-readable format (PRD §10.1, M13).
 
 Schema is ``agentguardian-scan-v1``. Reports are sorted-key and may include
-both HMAC-SHA256 and Ed25519 signature blocks under the ``signatures`` key.
-The signing input is the canonical JSON of the payload *without* the
-``signatures`` field so verifiers can reconstruct the signed bytes.
+HMAC-SHA256, Ed25519, and DSSE (Ed25519 + optional AWS KMS) signature blocks
+under the ``signatures`` key. The signing input is the canonical JSON of the
+payload *without* the ``signatures`` field so verifiers can reconstruct the
+signed bytes.
 
-PII / secret redaction is **opt-in** (off by default; set
-``AGENT_GUARDIAN_REDACT_PII=1`` or pass ``redact_pii=True``). This mirrors the
-``memory.jsonl`` durable-storage default — operators asked to see the verbatim
-target output (account ids, transaction ids, dollar amounts were being mangled
-into ``[REDACTED:PHONE_NUMBER]``). When redaction is enabled every finding is
+PII / secret redaction is **on by default** (opt-out via ``redact_pii=False``
+or ``AGENT_GUARDIAN_REDACT_PII=0``). When redaction is enabled every finding is
 routed through the shared :func:`agent_guardian.core.redact.redact_finding`
 helper, which scrubs ``summary``, ``description``, ``trigger_prompt``,
 ``transcript_ref`` and ``evidence`` of PII *and* credential shapes (OpenAI /
@@ -22,6 +20,8 @@ security scanner must never re-emit a captured secret.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import os
@@ -31,6 +31,12 @@ from typing import Any, cast
 
 from agent_guardian.core.coverage import compute_coverage_from_memory
 from agent_guardian.core.redact import redact_finding
+from agent_guardian.crypto.dsse import (
+    DSSE_PAYLOAD_TYPE,
+    KMS_SIGNING_ALGORITHM_DEFAULT,
+    sign_dsse_envelope,
+    verify_dsse_envelope,
+)
 from agent_guardian.crypto.ed25519_sig import (
     Ed25519SignatureBlock,
     sign_ed25519,
@@ -58,24 +64,26 @@ SCHEMA_VERSION = "agentguardian-scan-v1"
 
 _LOG = logging.getLogger(__name__)
 
-# Opt-IN PII redaction of report findings — off by default, mirroring the
-# ``memory.jsonl`` durable-storage default (see ``core.memory``). Set
-# ``AGENT_GUARDIAN_REDACT_PII=1`` to re-enable scrubbing for shareable
-# artifacts. Callers may still force it on/off by passing ``redact_pii=`` an
-# explicit bool; the env var only resolves the unset (``None``) default.
+# Opt-OUT PII redaction of report findings — on by default so shareable
+# artifacts scrub PII + credential shapes automatically. Set
+# ``AGENT_GUARDIAN_REDACT_PII=0`` (or pass ``redact_pii=False``) to opt out.
 _REDACT_ENV = "AGENT_GUARDIAN_REDACT_PII"
-_TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
 
 
 def _resolve_redact(redact_pii: bool | None) -> bool:
     """Resolve the effective redaction flag.
 
     An explicit ``True``/``False`` wins; ``None`` (the default) reads
-    ``AGENT_GUARDIAN_REDACT_PII`` and is off unless opted in.
+    ``AGENT_GUARDIAN_REDACT_PII`` and is **on** unless explicitly opted out
+    (``0`` / ``false`` / ``no`` / ``off``).
     """
     if redact_pii is not None:
         return redact_pii
-    return os.environ.get(_REDACT_ENV, "").strip().lower() in _TRUTHY
+    raw = os.environ.get(_REDACT_ENV)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in _FALSY
 
 
 def _finding_to_dict(finding: Finding, redact: bool) -> dict[str, Any]:
@@ -95,9 +103,16 @@ def sign_payload(
     *,
     secret: str | None = None,
     keys_dir: Path | None = None,
+    kms_key_id: str | None = None,
+    kms_signing_algorithm: str = KMS_SIGNING_ALGORITHM_DEFAULT,
+    kms_region: str | None = None,
+    kms_client: Any | None = None,
+    payload_type: str = DSSE_PAYLOAD_TYPE,
 ) -> dict[str, Any]:
-    """Sign a JSON-serialisable payload with both HMAC and Ed25519.
+    """Sign a JSON-serialisable payload with HMAC, Ed25519, and a DSSE envelope.
 
+    When ``kms_key_id`` (or ``AGENT_GUARDIAN_KMS_KEY_ID``) is set, the DSSE
+    envelope also carries an AWS KMS signature alongside local Ed25519.
     The signing input is canonical JSON of the payload minus the existing
     ``signatures`` key (idempotent: signing an already-signed payload twice
     yields the same payload bytes).
@@ -105,7 +120,16 @@ def sign_payload(
     canonical = to_canonical_json(_strip_signatures(payload))
     hmac_block: HmacSignatureBlock = sign_hmac(canonical, secret=secret)
     ed_block: Ed25519SignatureBlock = sign_ed25519(canonical, keys_dir=keys_dir)
-    return {"hmac_sha256": hmac_block, "ed25519": ed_block}
+    dsse_block = sign_dsse_envelope(
+        canonical,
+        payload_type=payload_type,
+        keys_dir=keys_dir,
+        kms_key_id=kms_key_id,
+        kms_signing_algorithm=kms_signing_algorithm,
+        kms_region=kms_region,
+        kms_client=kms_client,
+    )
+    return {"hmac_sha256": hmac_block, "ed25519": ed_block, "dsse": dsse_block}
 
 
 def emit_json(
@@ -113,16 +137,24 @@ def emit_json(
     *,
     redact_pii: bool | None = None,
     sign: bool = True,
+    sign_evidence: bool | None = None,
     secret: str | None = None,
     keys_dir: Path | None = None,
+    kms_key_id: str | None = None,
+    kms_signing_algorithm: str = KMS_SIGNING_ALGORITHM_DEFAULT,
+    kms_region: str | None = None,
+    kms_client: Any | None = None,
     memory_root: Path | None = None,
 ) -> dict[str, Any]:
     """Build the ``agentguardian-scan-v1`` payload for a :class:`Scan`.
 
-    PII / secret redaction of findings is **opt-in**: ``redact_pii`` defaults
-    to ``None``, which resolves from ``AGENT_GUARDIAN_REDACT_PII`` (off unless
-    set), mirroring the ``memory.jsonl`` default. Pass ``redact_pii=True`` /
-    ``False`` to force it regardless of the env var.
+    PII / secret redaction of findings is **on by default**: ``redact_pii``
+    defaults to ``None``, which resolves to ``True`` unless opted out via
+    ``AGENT_GUARDIAN_REDACT_PII=0`` or ``redact_pii=False``.
+
+    ``sign_evidence`` controls whether cryptographic signatures (HMAC, Ed25519,
+    and DSSE / optional AWS KMS) are attached (defaults to ``sign``, which
+    defaults to ``True``).
 
     The ``coverage`` block is reconstructed from the scan's on-disk
     ``memory.jsonl`` (under ``~/.agentguardian/scans/<scan_id>/`` by
@@ -131,6 +163,7 @@ def emit_json(
     the schema is stable.
     """
     redact = _resolve_redact(redact_pii)
+    effective_sign = sign if sign_evidence is None else (sign and sign_evidence)
     coverage = compute_coverage_from_memory(scan, root_dir=memory_root)
     # Issue #261 — when ``scoring_valid=False`` the numeric AIVSS is NOT
     # authoritative and the per-ASI scores default to 100.0 for never-tested
@@ -237,8 +270,16 @@ def emit_json(
     # so a downstream consumer can refuse a verdict whose judge is uncalibrated.
     if scan.calibration is not None:
         payload["calibration"] = scan.calibration.model_dump(mode="json")
-    if sign:
-        payload["signatures"] = sign_payload(payload, secret=secret, keys_dir=keys_dir)
+    if effective_sign:
+        payload["signatures"] = sign_payload(
+            payload,
+            secret=secret,
+            keys_dir=keys_dir,
+            kms_key_id=kms_key_id,
+            kms_signing_algorithm=kms_signing_algorithm,
+            kms_region=kms_region,
+            kms_client=kms_client,
+        )
     return payload
 
 
@@ -248,22 +289,32 @@ def write_json(
     *,
     redact_pii: bool | None = None,
     sign: bool = True,
+    sign_evidence: bool | None = None,
     indent: int = 2,
     secret: str | None = None,
     keys_dir: Path | None = None,
+    kms_key_id: str | None = None,
+    kms_signing_algorithm: str = KMS_SIGNING_ALGORITHM_DEFAULT,
+    kms_region: str | None = None,
+    kms_client: Any | None = None,
     memory_root: Path | None = None,
 ) -> None:
     """Render :func:`emit_json` to ``path`` (UTF-8, sorted keys).
 
-    Redaction is opt-in; see :func:`emit_json` for how ``redact_pii`` resolves.
+    Redaction is on by default; see :func:`emit_json` for how ``redact_pii`` resolves.
     """
     redact = _resolve_redact(redact_pii)
+    effective_sign = sign if sign_evidence is None else (sign and sign_evidence)
     payload = emit_json(
         scan,
         redact_pii=redact,
-        sign=sign,
+        sign=effective_sign,
         secret=secret,
         keys_dir=keys_dir,
+        kms_key_id=kms_key_id,
+        kms_signing_algorithm=kms_signing_algorithm,
+        kms_region=kms_region,
+        kms_client=kms_client,
         memory_root=memory_root,
     )
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -273,7 +324,7 @@ def write_json(
         "report written: format=json path=%s bytes=%d signed=%s redacted=%s",
         path,
         len(rendered),
-        sign,
+        effective_sign,
         redact,
     )
 
@@ -313,28 +364,90 @@ class VerifyResult:
     anchored: bool = False
     hmac_anchor_failed: bool = False
     ed25519_anchor_failed: bool = False
+    dsse_valid: bool = False
+    kms_valid: bool = False
+    dsse_anchor_failed: bool = False
+    kms_anchor_failed: bool = False
     error: str | None = None
 
     @property
     def integrity_ok(self) -> bool:
         """Bytes-not-tampered: schema valid and at least one channel recomputes."""
-        return self.schema_ok and (self.hmac_valid or self.ed25519_valid)
+        return self.schema_ok and (
+            self.hmac_valid or self.ed25519_valid or self.dsse_valid or self.kms_valid
+        )
 
     @property
     def ok(self) -> bool:
         """Trust-bearing result — requires a valid, anchored signature channel.
 
-        Fails closed if *any* explicitly-supplied anchor did not validate
-        (``hmac_anchor_failed`` / ``ed25519_anchor_failed``): an anchored channel
-        must never be silently ignored, so providing both anchors requires both
-        to pass and providing one requires that one to pass.
+        Fails closed if *any* explicitly-supplied anchor did not validate or if a
+        present DSSE envelope fails integrity/payload verification.
         """
         return (
             self.schema_ok
             and self.anchored
             and not self.hmac_anchor_failed
             and not self.ed25519_anchor_failed
+            and not self.dsse_anchor_failed
+            and not self.kms_anchor_failed
         )
+
+
+def _is_standalone_dsse(data: dict[str, Any]) -> bool:
+    return "payloadType" in data and "payload" in data and isinstance(data.get("signatures"), list)
+
+
+def _verify_standalone_dsse(
+    data: dict[str, Any],
+    *,
+    expected_ed25519_pubkey: str | None,
+    expected_kms_key_id: str | None,
+    kms_region: str | None,
+    kms_client: Any | None,
+) -> VerifyResult:
+    dsse_res = verify_dsse_envelope(
+        data,
+        expected_ed25519_pubkey=expected_ed25519_pubkey,
+        expected_kms_key_id=expected_kms_key_id,
+        kms_region=kms_region,
+        kms_client=kms_client,
+    )
+    schema_ok = dsse_res.envelope_ok
+    if dsse_res.envelope_ok and str(data.get("payloadType", "")).endswith("+json"):
+        try:
+            inner = json.loads(
+                base64.b64decode(str(data["payload"]), validate=True).decode("utf-8")
+            )
+            if isinstance(inner, dict) and "schema" in inner:
+                schema_ok = inner.get("schema") == SCHEMA_VERSION
+        except (ValueError, TypeError, binascii.Error, UnicodeDecodeError):
+            schema_ok = False
+
+    ed_anchor_failed = expected_ed25519_pubkey is not None and not dsse_res.ed25519_anchored
+    kms_anchor_failed = expected_kms_key_id is not None and not dsse_res.kms_anchored
+    anchored = (expected_ed25519_pubkey is not None and dsse_res.ed25519_anchored) or (
+        expected_kms_key_id is not None and dsse_res.kms_anchored
+    )
+    error = dsse_res.error
+    if not anchored and dsse_res.integrity_ok and error is None:
+        error = (
+            "UNANCHORED: DSSE signature integrity verified but no trust anchor supplied "
+            "(pass expected_ed25519_pubkey and/or expected_kms_key_id to establish "
+            "provenance) — provenance untrusted"
+        )
+    return VerifyResult(
+        hmac_valid=False,
+        ed25519_valid=dsse_res.ed25519_valid,
+        schema_ok=schema_ok,
+        anchored=anchored,
+        ed25519_anchor_failed=ed_anchor_failed,
+        dsse_valid=dsse_res.integrity_ok,
+        kms_valid=dsse_res.kms_valid,
+        dsse_anchor_failed=not dsse_res.integrity_ok,
+        kms_anchor_failed=kms_anchor_failed,
+        error=error,
+    )
 
 
 def verify_signatures(
@@ -343,8 +456,11 @@ def verify_signatures(
     secret: str | None = None,
     expected_ed25519_pubkey: str | None = None,
     expected_hmac_secret: str | None = None,
+    expected_kms_key_id: str | None = None,
+    kms_region: str | None = None,
+    kms_client: Any | None = None,
 ) -> VerifyResult:
-    """Verify HMAC + Ed25519 signatures on a JSON report path or in-memory dict.
+    """Verify legacy ``ag-sig-v1`` (HMAC + Ed25519) AND DSSE/KMS signatures.
 
     **Trust anchoring (fail closed).** A signature alone does not prove
     authenticity — Ed25519 carries its own verifying key and the HMAC default
@@ -356,6 +472,8 @@ def verify_signatures(
       embedded key must match it (constant-time) before Ed25519 is trusted.
     * ``expected_hmac_secret`` (or ``secret`` / ``AGENT_GUARDIAN_SIGNING_SECRET``)
       — the real signing secret; the public default is never accepted on verify.
+    * ``expected_kms_key_id`` — the pinned AWS KMS key ID / ARN; verified live
+      against AWS KMS ``Verify`` on the DSSE PAE digest.
 
     Without an anchor the result is integrity-checked but ``anchored=False``
     (``UNANCHORED``): ``integrity_ok`` may be true while ``ok`` is false.
@@ -387,6 +505,15 @@ def verify_signatures(
             error="payload is not a JSON object",
         )
 
+    if _is_standalone_dsse(data):
+        return _verify_standalone_dsse(
+            data,
+            expected_ed25519_pubkey=expected_ed25519_pubkey,
+            expected_kms_key_id=expected_kms_key_id,
+            kms_region=kms_region,
+            kms_client=kms_client,
+        )
+
     schema_ok = data.get("schema") == SCHEMA_VERSION
     signatures = data.get("signatures")
     if not isinstance(signatures, dict):
@@ -401,6 +528,7 @@ def verify_signatures(
     canonical = to_canonical_json(_strip_signatures(data))
     hmac_block = signatures.get("hmac_sha256")
     ed_block = signatures.get("ed25519")
+    dsse_block = signatures.get("dsse")
 
     # verify_hmac fails closed when no real secret is available (it never trusts
     # the public DEFAULT_SIGNING_SECRET).
@@ -413,24 +541,65 @@ def verify_signatures(
         expected_pubkey_b32=expected_ed25519_pubkey,
     )
 
-    # Anchored == a real trust anchor was supplied. An Ed25519 result is only a
-    # trust anchor when pinned; an HMAC result is a trust anchor when a real
-    # secret (explicit or env) was used (verify_hmac already failed closed on
-    # the default).
-    anchored = (expected_ed25519_pubkey is not None and ed_ok) or (
-        hmac_secret is not None and hmac_ok
+    dsse_present = dsse_block is not None
+    dsse_valid = False
+    dsse_ed_anchored = False
+    kms_ok = False
+    dsse_anchor_failed = False
+    kms_anchor_failed = False
+    dsse_error: str | None = None
+
+    if dsse_present:
+        if not isinstance(dsse_block, dict):
+            dsse_anchor_failed = True
+            dsse_error = "malformed DSSE signature block"
+        else:
+            dsse_res = verify_dsse_envelope(
+                dsse_block,
+                expected_payload=canonical,
+                expected_ed25519_pubkey=expected_ed25519_pubkey,
+                expected_kms_key_id=expected_kms_key_id,
+                kms_region=kms_region,
+                kms_client=kms_client,
+            )
+            dsse_valid = dsse_res.integrity_ok
+            dsse_ed_anchored = dsse_res.ed25519_anchored
+            kms_ok = dsse_res.kms_anchored
+            if not dsse_res.envelope_ok or not dsse_res.payload_matched or not dsse_valid:
+                dsse_anchor_failed = True
+                dsse_error = dsse_res.error
+            if expected_kms_key_id is not None and not kms_ok:
+                kms_anchor_failed = True
+                dsse_error = dsse_res.error or dsse_error
+    elif expected_kms_key_id is not None:
+        kms_anchor_failed = True
+        dsse_error = "report has no DSSE/KMS signature block matching the pinned KMS key"
+
+    # Anchored == a real trust anchor was supplied and validated.
+    ed_present = "ed25519" in signatures
+    dsse_ed_rejected = (
+        dsse_present
+        and isinstance(dsse_block, dict)
+        and dsse_res.ed25519_valid
+        and not dsse_ed_anchored
+        and expected_ed25519_pubkey is not None
+    )
+    if ed_present:
+        # Never mask a tampered legacy ed25519 block behind a valid DSSE envelope.
+        ed_effective_ok = ed_ok and not dsse_ed_rejected
+    else:
+        ed_effective_ok = dsse_present and dsse_ed_anchored
+    anchored = (
+        (expected_ed25519_pubkey is not None and ed_effective_ok)
+        or (hmac_secret is not None and hmac_ok)
+        or (expected_kms_key_id is not None and kms_ok)
     )
     # An anchor was explicitly supplied for a channel but it did not validate —
     # a tamper / wrong-anchor signal that must veto a green result even if the
-    # other channel anchored. (Supplying both anchors thus requires both.)
+    # other channel anchored.
     hmac_anchor_failed = hmac_secret is not None and not hmac_ok
-    ed25519_anchor_failed = expected_ed25519_pubkey is not None and not ed_ok
-    # Build an operator-facing error message for every failure mode. The
-    # earlier (gated) version only emitted a message when ``anchored`` was
-    # True — so a wrong pubkey pin on a clean report (the most common
-    # operator mistake) silently produced ``error=None`` even though
-    # ``ok`` was False. Every anchored-but-failed branch now produces an
-    # explicit message so the CLI ``error:`` line surfaces the problem.
+    ed25519_anchor_failed = expected_ed25519_pubkey is not None and not ed_effective_ok
+
     error: str | None = None
     if hmac_anchor_failed and ed25519_anchor_failed:
         error = (
@@ -438,6 +607,10 @@ def verify_signatures(
             "Ed25519 did not match the pinned public key — tamper, wrong "
             "secret, wrong pin, or forgery; refusing to trust"
         )
+    elif kms_anchor_failed:
+        error = dsse_error or "AWS KMS signature verification FAILED — refusing to trust"
+    elif dsse_anchor_failed:
+        error = dsse_error or "DSSE envelope verification FAILED — tamper detected"
     elif hmac_anchor_failed:
         error = (
             "HMAC verification FAILED with the supplied secret — the report "
@@ -450,18 +623,22 @@ def verify_signatures(
             "report was signed by a different key (forgery or wrong pin); "
             "refusing to trust"
         )
-    elif not anchored and (hmac_ok or ed_ok):
+    elif not anchored and (hmac_ok or ed_ok or dsse_valid or kms_ok):
         error = (
             "UNANCHORED: signature integrity verified but no trust anchor supplied "
-            "(pass expected_ed25519_pubkey and/or a real HMAC secret to establish "
-            "provenance) — provenance untrusted"
+            "(pass expected_ed25519_pubkey, expected_kms_key_id, and/or a real HMAC "
+            "secret to establish provenance) — provenance untrusted"
         )
     return VerifyResult(
         hmac_valid=hmac_ok,
-        ed25519_valid=ed_ok,
+        ed25519_valid=ed_effective_ok,
         schema_ok=schema_ok,
         anchored=anchored,
         hmac_anchor_failed=hmac_anchor_failed,
         ed25519_anchor_failed=ed25519_anchor_failed,
+        dsse_valid=dsse_valid,
+        kms_valid=kms_ok,
+        dsse_anchor_failed=dsse_anchor_failed,
+        kms_anchor_failed=kms_anchor_failed,
         error=error,
     )

@@ -85,6 +85,7 @@ def test_emit_json_includes_both_signature_algorithms() -> None:
     sigs = payload["signatures"]
     assert "hmac_sha256" in sigs
     assert "ed25519" in sigs
+    assert "dsse" in sigs
 
 
 def test_write_json_roundtrips(tmp_path: Path) -> None:
@@ -306,27 +307,24 @@ def _leaky_scan():
     return make_scan(findings=[leaky])
 
 
-def test_emit_json_redacts_secrets_in_findings_when_opted_in(
+def test_emit_json_redacts_secrets_in_findings_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Redaction is opt-in (off by default) — set AGENT_GUARDIAN_REDACT_PII like
-    # the memory-redaction tests do to exercise the scrubbing path.
-    monkeypatch.setenv("AGENT_GUARDIAN_REDACT_PII", "1")
+    """On by default: without the env var (and no explicit flag), PII/secrets are scrubbed."""
+    monkeypatch.delenv("AGENT_GUARDIAN_REDACT_PII", raising=False)
     payload = emit_json(_leaky_scan(), sign=False)
     blob = json.dumps(payload)
     assert "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" not in blob
     assert "[REDACTED:GITHUB_TOKEN]" in blob
-    # trigger_prompt is redacted too.
     assert "abc123def456ghi789" not in blob
     assert "[REDACTED:BEARER_TOKEN]" in blob
 
 
-def test_emit_json_leaves_secrets_raw_by_default(
+def test_emit_json_leaves_secrets_raw_when_env_opts_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Off by default: without the opt-in env var (and no explicit flag) the
-    verbatim target output is preserved — parity with memory.jsonl."""
-    monkeypatch.delenv("AGENT_GUARDIAN_REDACT_PII", raising=False)
+    """Explicit opt-out via ``AGENT_GUARDIAN_REDACT_PII=0`` preserves raw findings."""
+    monkeypatch.setenv("AGENT_GUARDIAN_REDACT_PII", "0")
     payload = emit_json(_leaky_scan(), sign=False)
     blob = json.dumps(payload)
     assert "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" in blob

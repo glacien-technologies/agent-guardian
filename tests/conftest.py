@@ -78,5 +78,13 @@ def _force_wide_terminal_for_click(monkeypatch: pytest.MonkeyPatch) -> None:
     # Also force these for any subprocess-shell-based help renders that
     # bypass the in-process shutil patch.
     monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("TERMINAL_WIDTH", "200")
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setenv("TERM", "dumb")  # disables Rich ANSI on any code path
+    try:
+        import typer.rich_utils as _typer_rich_utils
+
+        monkeypatch.setattr(_typer_rich_utils, "MAX_WIDTH", 200, raising=False)
+        monkeypatch.setattr(_typer_rich_utils, "FORCE_TERMINAL", False, raising=False)
+    except ImportError:
+        pass

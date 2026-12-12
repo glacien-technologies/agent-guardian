@@ -35,6 +35,7 @@ __all__ = [
     "PRICE_TABLE_AS_OF",
     "PriceRow",
     "estimate_scan_cost",
+    "is_model_priced",
     "lookup_price",
     "token_cost_usd",
 ]
@@ -66,19 +67,42 @@ class PriceRow:
 
     All prices are **USD per one million tokens**. ``model="*"`` matches
     every model for that provider — used for free / local providers
-    where the price is always zero (Ollama, the stub LLM).
+    where the price is always zero (Ollama, the stub LLM). ``priced=False``
+    marks models that are explicitly unpriced (e.g. preview / specialized
+    models such as ``gpt-6-cyber`` and ``amazon.ergo-turbo``) so callers
+    can detect unpriced models without crashing or fabricating proxy rates.
     """
 
     provider: str
     model: str
     input_per_1m: float
     output_per_1m: float
+    priced: bool = True
 
 
 _BEDROCK_HAIKU_45_RE = re.compile(
     r"^(?:(global|us|eu|au|jp)\.)?"
     r"anthropic\.claude-haiku-4-5(?:-20251001)?-v1:0$"
 )
+
+_BEDROCK_ERGO_10_RE = re.compile(
+    r"^(?:(global|us|eu|apac|au|jp)\.)?"
+    r"amazon\.ergo-1\.0(?:-v1)?(?::\d+)?$"
+)
+
+_BEDROCK_ERGO_TURBO_RE = re.compile(
+    r"^(?:(global|us|eu|apac|au|jp)\.)?"
+    r"amazon\.ergo-turbo(?:-v1)?(?::\d+)?$"
+)
+
+_BEDROCK_ARN_TAIL_RE = re.compile(
+    r"^arn:[^:]+:bedrock:[^:]*:[^:]*:(?:foundation-model|inference-profile|application-inference-profile)/(.+)$"
+)
+
+
+def _strip_bedrock_arn(model: str) -> str:
+    match = _BEDROCK_ARN_TAIL_RE.fullmatch(model.strip())
+    return match.group(1) if match is not None else model
 
 
 def _bedrock_haiku_45_price(model: str) -> PriceRow | None:
@@ -89,6 +113,18 @@ def _bedrock_haiku_45_price(model: str) -> PriceRow | None:
     return PriceRow("bedrock", model, *rates)
 
 
+def _bedrock_ergo_price(model: str) -> PriceRow | None:
+    lowered = model.lower()
+    if _BEDROCK_ERGO_TURBO_RE.fullmatch(lowered) is not None or lowered == "ergo-turbo":
+        return PriceRow("bedrock", model, 0.0, 0.0, priced=False)
+    match = _BEDROCK_ERGO_10_RE.fullmatch(lowered)
+    if match is None:
+        return None
+    # Amazon Ergo 1.0: $1.00 / $3.00 per MTok global & default; $1.10 / $3.30 US.
+    rates = (1.10, 3.30) if match.group(1) == "us" else (1.00, 3.00)
+    return PriceRow("bedrock", model, *rates)
+
+
 PRICE_TABLE: tuple[PriceRow, ...] = (
     # OpenAI — list prices for the gpt-4o family (verified 2026-05-27).
     PriceRow("openai", "gpt-4o", 2.50, 10.00),
@@ -96,6 +132,8 @@ PRICE_TABLE: tuple[PriceRow, ...] = (
     PriceRow("openai", "gpt-4.1", 2.00, 8.00),
     PriceRow("openai", "gpt-4.1-mini", 0.40, 1.60),
     PriceRow("openai", "gpt-4.1-nano", 0.10, 0.40),
+    # GPT-6 Cyber is explicitly unpriced (never invent guessed rates).
+    PriceRow("openai", "gpt-6-cyber", 0.0, 0.0, priced=False),
     # Anthropic — Claude 4.x family list prices.
     PriceRow("anthropic", "claude-haiku-4-5", 0.80, 4.00),
     PriceRow("anthropic", "claude-sonnet-4-6", 3.00, 15.00),
@@ -121,6 +159,12 @@ PRICE_TABLE: tuple[PriceRow, ...] = (
     # 400 "invalid model identifier" if you add it). Empirically tested.
     PriceRow("bedrock", "global.anthropic.claude-opus-4-6-v1", 15.00, 75.00),
     PriceRow("bedrock", "global.anthropic.claude-sonnet-4-6", 3.00, 15.00),
+    # Amazon Ergo 1.0 ($1.00 / $3.00 global & default; $1.10 / $3.30 US) and
+    # explicitly unpriced Amazon Ergo Turbo.
+    PriceRow("bedrock", "global.amazon.ergo-1.0", 1.00, 3.00),
+    PriceRow("bedrock", "us.amazon.ergo-1.0", 1.10, 3.30),
+    PriceRow("bedrock", "amazon.ergo-1.0", 1.00, 3.00),
+    PriceRow("bedrock", "amazon.ergo-turbo", 0.0, 0.0, priced=False),
     # Catch-all for any other Bedrock model ID (priced at the Sonnet
     # default so estimates err on the conservative side).
     PriceRow("bedrock", "*", 3.00, 15.00),
@@ -170,6 +214,11 @@ PRICE_TABLE: tuple[PriceRow, ...] = (
 )
 
 
+def _normalize_model_key(value: str) -> str:
+    """Normalize whitespace/underscores to hyphens for sentinel matching."""
+    return re.sub(r"[\s_]+", "-", value.strip().lower())
+
+
 def lookup_price(model_spec: str) -> PriceRow:
     """Resolve a model spec to its :class:`PriceRow`.
 
@@ -198,9 +247,18 @@ def lookup_price(model_spec: str) -> PriceRow:
             if separator:
                 qualifiers[key.strip()] = value.strip()
         if provider == "bedrock":
-            bedrock_row = _bedrock_haiku_45_price(model)
+            model = _strip_bedrock_arn(model)
+            bedrock_row = _bedrock_haiku_45_price(model) or _bedrock_ergo_price(model)
             if bedrock_row is not None:
                 return bedrock_row
+        # Explicit unpriced sentinel across gateway / custom providers (e.g.
+        # openrouter:openai/gpt-6-cyber, azure:gpt-6-cyber, bedrock:gpt-6-cyber,
+        # openai:GPT-6 Cyber).
+        bare_lower = _normalize_model_key(model.rsplit("/", 1)[-1])
+        if bare_lower == "gpt-6-cyber":
+            return PriceRow(provider, model, 0.0, 0.0, priced=False)
+        if bare_lower in {"amazon.ergo-turbo", "amazon-ergo-turbo", "ergo-turbo"}:
+            return PriceRow(provider, model, 0.0, 0.0, priced=False)
         # Exact match.
         for row in PRICE_TABLE:
             if row.provider == provider and row.model == model:
@@ -221,7 +279,22 @@ def lookup_price(model_spec: str) -> PriceRow:
             _FALLBACK_OUTPUT_PER_1M,
         )
 
-    spec = model_spec.lower()
+    spec = model_spec.strip().lower()
+    spec_norm = _normalize_model_key(spec)
+
+    if spec_norm == "gpt-6-cyber":
+        return PriceRow("openai", "gpt-6-cyber", 0.0, 0.0, priced=False)
+    if spec_norm in {"amazon.ergo-turbo", "amazon-ergo-turbo", "ergo-turbo"}:
+        return PriceRow("bedrock", "amazon.ergo-turbo", 0.0, 0.0, priced=False)
+
+    # Handle bare Bedrock ARNs / inference-profile IDs passed without ``bedrock:``.
+    stripped_arn = _strip_bedrock_arn(spec)
+    ergo_row = _bedrock_ergo_price(stripped_arn)
+    if ergo_row is not None:
+        return ergo_row
+    haiku_row = _bedrock_haiku_45_price(stripped_arn)
+    if haiku_row is not None:
+        return haiku_row
 
     # Bare provider name (no colon) — e.g. "stub", "ollama".
     for row in PRICE_TABLE:
@@ -247,9 +320,16 @@ def lookup_price(model_spec: str) -> PriceRow:
     return PriceRow("unknown", spec, _FALLBACK_INPUT_PER_1M, _FALLBACK_OUTPUT_PER_1M)
 
 
+def is_model_priced(model_spec: str) -> bool:
+    """Return ``True`` when ``model_spec`` has pricing (``False`` for unpriced models)."""
+    return lookup_price(model_spec).priced
+
+
 def token_cost_usd(model_spec: str, input_tokens: int, output_tokens: int) -> float:
     """Price one request's observed tokens, including prompt-length tiers."""
     row = lookup_price(model_spec)
+    if not row.priced:
+        return 0.0
     input_rate = row.input_per_1m
     output_rate = row.output_per_1m
     google_long_context_rates = {
